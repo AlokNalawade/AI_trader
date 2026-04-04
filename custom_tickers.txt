@@ -1,0 +1,41 @@
+# Retail & Meme
+AMC
+GME
+SOFI
+PLUG
+FCEL
+SNDL
+CLOV
+WISH
+BB
+NOK
+MARA
+RIOT
+LCID
+NIO
+MVIS
+FUBO
+
+# AI & High Growth
+PLTR
+SNOW
+CRWD
+PATH
+UPST
+AFRM
+RIVN
+
+# Crypto & FinTech
+COIN
+MSTR
+HOOD
+SQ
+PYPL
+
+# High Volatility
+DKNG
+PTON
+ROKU
+DNA
+PACB
+ZILLOW

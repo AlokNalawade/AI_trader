@@ -1,0 +1,23 @@
+# US Market (NYSE/NASDAQ)
+AAPL
+MSFT
+NVDA
+TSLA
+GLD
+SLV
+META
+AMZN
+GOOG
+SHOP
+
+# Canadian Market (TSX)
+DFN.TO
+DSV.TO  
+YNVD.TO
+ENB.TO
+YTSL.TO
+
+# Indian Market (NSE)
+#RELIANCE.NS
+#TCS.NS
+#INFY.NS
