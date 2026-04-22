@@ -138,10 +138,22 @@ def get_ai_sentiment(model, name, headlines):
         console.print(f"[yellow]Ollama AI fallback or error: {e}[/yellow]")
         return {"sentiment_score": 0.0, "reason": "AI Error", "risk_factor": "unknown"}
 
-def evaluate_signal(price, ema_50, rsi, sentiment_score):
-    # Action is 'BUY' if Price > 50-EMA AND RSI < 40 (Oversold) AND AI Sentiment > 0.4.
-    if price > ema_50 and rsi < 40 and sentiment_score > 0.4:
+def evaluate_signal(price, ema_50, ema_200, rsi, macd, sentiment_score):
+    # BUY Criteria (Swing Trade Entry):
+    # 1. Price in uptrend (Price > 200-EMA)
+    # 2. Pullback / Oversold (RSI < 45)
+    # 3. Momentum turning positive (MACD > 0)
+    # 4. Positive AI Sentiment (> 0.3)
+    if price > ema_200 and rsi < 45 and macd > 0 and sentiment_score > 0.3:
         return "BUY"
+        
+    # SELL Criteria (Swing Trade Exit):
+    # 1. Overbought (RSI > 70) 
+    # 2. Trend broken (Price < 50-EMA) 
+    # 3. Negative AI Sentiment (< -0.3)
+    if rsi > 70 or price < ema_50 or sentiment_score < -0.3:
+        return "SELL"
+        
     return "HOLD"
 
 def update_pnl(conn):
@@ -247,8 +259,8 @@ def main():
             sentiment = ai_result.get("sentiment_score", 0.0)
             reason = ai_result.get("reason", "")
             
-            action = evaluate_signal(price, ema_50, rsi, sentiment)
-            action_colored = f"[green]{action}[/]" if action == "BUY" else f"[yellow]{action}[/]"
+            action = evaluate_signal(price, ema_50, ema_200, rsi, macd, sentiment)
+            action_colored = f"[green]{action}[/]" if action == "BUY" else f"[red]{action}[/]" if action == "SELL" else f"[yellow]{action}[/]"
             
             tech_str = f"RSI: {rsi:.1f}\nEMA50: {ema_50:.2f}"
             ai_str = f"Score: {sentiment:.2f}\n[dim]{reason[:40]}[/dim]"
