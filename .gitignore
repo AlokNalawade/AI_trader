@@ -1,3 +1,6 @@
 *.db
 *.pkl
 __pycache__/
+scratch_*.py
+*.log
+*.html

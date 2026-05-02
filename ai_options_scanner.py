@@ -55,14 +55,14 @@ def get_dynamic_tickers():
         additional_stocks = []
         try:
             import os
-            if os.path.exists('custom_tickers.txt'):
-                with open('custom_tickers.txt', 'r') as f:
+            if os.path.exists('my_tickers.txt'):
+                with open('my_tickers.txt', 'r') as f:
                     for line in f:
                         cleaned = line.strip()
                         if cleaned and not cleaned.startswith('#'):
                             additional_stocks.append(cleaned)
         except Exception as e:
-            console.print(f"[yellow]Could not read custom_tickers.txt: {e}[/yellow]")
+            console.print(f"[yellow]Could not read my_tickers.txt: {e}[/yellow]")
         
         # Combine everything and remove duplicates
         combined_tickers = list(set(all_market_tickers + additional_stocks))
@@ -184,7 +184,8 @@ def analyze_ticker(ticker_symbol, min_volume=1000, vol_oi_ratio=3.0, min_price=0
                         "Vol/OI": round(ratio, 2),
                         "Last Price": row['lastPrice'],
                         "IV": f"{row['impliedVolatility']:.2%}",
-                        "Execution": exec_type
+                        "Execution": exec_type,
+                        "Premium": vol * row['lastPrice'] * 100
                     })
     except Exception:
         # Silently skip tickers that fail to keep the progress bar clean
@@ -237,7 +238,7 @@ def get_ai_trade_idea(model, ticker, stock_price, anomalies, headlines):
         anomalies_str += f"- {a['Type']} at Strike ${a['Strike']} (Volume: {a['Volume']}, OI: {a['OI']}, Ratio: {a['Vol/OI']}x)\n"
         
     prompt = f"""
-    You are an expert options trader.
+    You are an expert, unbiased quantitative options trader.
     We just detected massive unusual options volume for {ticker} (Current Stock Price: ${stock_price}).
     
     The following anomalous options activity was detected:
@@ -246,10 +247,15 @@ def get_ai_trade_idea(model, ticker, stock_price, anomalies, headlines):
     Recent Headlines for {ticker}:
     {', '.join(headlines)}
     
-    Based ONLY on these headlines and the fact that there is huge unusual activity, suggest a unified directional trade positioning.
+    CRITICAL INSTRUCTIONS:
+    1. Look at the Type of the anomalies above. If they are predominantly PUTs, you MUST strongly consider bearish actions (BUY PUTS or SHORT SHARES).
+    2. If they are predominantly CALLs, you MUST strongly consider bullish actions (BUY CALLS or BUY SHARES).
+    3. You must cross-reference this directional bias with the sentiment of the recent headlines. If the headlines contradict the option activity, choose 'AVOID'.
+    4. DO NOT default to 'BUY CALLS'. You will be penalized for bullish bias if the data points to PUTs.
+    
     Return ONLY a valid JSON object with the keys:
     - 'action': 'BUY CALLS', 'BUY PUTS', 'BUY SHARES', 'SHORT SHARES', or 'AVOID'
-    - 'reason': 'a concise 1-2 sentence explanation of why the news and combined anomalies support this action'
+    - 'reason': 'a concise 1-2 sentence explanation of why the news and the specific CALL/PUT anomalies support this action'
     """
     
     try:
@@ -288,16 +294,31 @@ def main():
         console.print("\nNo highly unusual options activity found based on current criteria.", style="yellow")
         return
     
-    # Sort by the highest Vol/OI ratio
-    results.sort(key=lambda x: x["Vol/OI"], reverse=True)
+    # --- Multi-Leg Strategy Detection ---
+    from collections import defaultdict
+    strategy_groups = defaultdict(list)
+    for r in results:
+        strategy_groups[(r["Ticker"], r["Exp"])].append(r)
+        
+    for r in results:
+        group = strategy_groups[(r["Ticker"], r["Exp"])]
+        if len(group) > 1:
+            r["Strategy"] = "Spread/Multi"
+        else:
+            r["Strategy"] = "Single"
+            
+    # Sort by the highest Premium (Dollar Volume)
+    results.sort(key=lambda x: x["Premium"], reverse=True)
     
     table = Table(title="🔥 Highly Unusual Options Volume (Top 50) 🔥")
     table.add_column("Ticker", style="bold cyan")
     table.add_column("Stock Price", justify="right", style="cyan")
     table.add_column("Type", style="bold magenta")
+    table.add_column("Strategy", justify="center", style="bold green")
     table.add_column("Expiry", style="yellow")
     table.add_column("Strike", style="green")
     table.add_column("Wait/Exec", style="bold white")
+    table.add_column("Premium", justify="right", style="bold yellow")
     table.add_column("Volume", justify="right")
     table.add_column("OI", justify="right")
     table.add_column("Vol/OI Ratio", justify="right", style="bold red")
@@ -305,18 +326,27 @@ def main():
     table.add_column("Implied Vol.", justify="right")
     
     for r in results[:50]:
+        premium_str = f"${r['Premium']:,.0f}"
         table.add_row(
-            r["Ticker"], f"${r.get('Stock Price', 0.0):.2f}", r["Type"], r["Exp"], f"${r['Strike']:.2f}", 
-            r.get("Execution", "UNKNOWN"), str(r["Volume"]), str(r["OI"]), f"{r['Vol/OI']}x", 
+            r["Ticker"], f"${r.get('Stock Price', 0.0):.2f}", r["Type"], r["Strategy"], r["Exp"], f"${r['Strike']:.2f}", 
+            r.get("Execution", "UNKNOWN"), premium_str, str(r["Volume"]), str(r["OI"]), f"{r['Vol/OI']}x", 
             f"${r['Last Price']:.2f}", r["IV"]
         )
         
     console.print("\n")
     console.print(table)
     
-    # AI Sentiment Analysis on Top 7
-    top_7 = results[:7]
-    console.print("\n[bold magenta]🧠 Running AI Market Analysis on Top 7 Anomalies (llama3)...[/bold magenta]")
+    # AI Sentiment Analysis on Top 7 Unique Tickers
+    top_7 = []
+    seen_for_top = set()
+    for r in results:
+        if r["Ticker"] not in seen_for_top:
+            seen_for_top.add(r["Ticker"])
+            top_7.append(r)
+            if len(top_7) == 7:
+                break
+                
+    console.print("\n[bold magenta]🧠 Running AI Market Analysis on Top 7 Unique Anomalies (llama3)...[/bold magenta]")
     
     ai_table = Table(title="🤖 AI Trade Suggestions (Top 7)", show_lines=True)
     ai_table.add_column("Ticker", style="bold cyan")
@@ -343,8 +373,13 @@ def main():
         ai_suggestion = get_ai_trade_idea("llama3", ticker, stock_price, anomalies, headlines)
         ticker_ai_actions[ticker] = ai_suggestion
         
+    seen_tickers = set()
     for r in top_7:
         ticker = r["Ticker"]
+        if ticker in seen_tickers:
+            continue
+        seen_tickers.add(ticker)
+        
         ai_suggestion = ticker_ai_actions[ticker]
         
         action = ai_suggestion.get("action", "AVOID")

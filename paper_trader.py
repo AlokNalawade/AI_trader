@@ -140,7 +140,8 @@ def run_simulation():
                         "Action": action,
                         "Asset": f"{ticker} {asset_type}",
                         "Entry": price,
-                        "Invested": total_invested
+                        "Exit": None,
+                        "Date": row['time']
                     })
                     
         elif action == "SELL" and asset_type == 'stock':
@@ -152,14 +153,50 @@ def run_simulation():
                     if price and price > 0:
                         cash += (pos['shares'] * price)
                         to_remove.append(pid)
+                        trade_log.append({
+                            "Action": "SELL (Signal)",
+                            "Asset": f"{ticker} stock",
+                            "Entry": pos['entry_price'],
+                            "Exit": price,
+                            "Date": row['time']
+                        })
             for pid in to_remove:
                 del portfolio[pid]
                 
+    # Print execution log
+    if trade_log:
+        log_table = Table(title="Historical Trade Execution Log")
+        log_table.add_column("Date", style="dim")
+        log_table.add_column("Action", style="bold")
+        log_table.add_column("Asset", style="cyan")
+        log_table.add_column("Buy Price", justify="right", style="green")
+        log_table.add_column("Sell Price", justify="right", style="magenta")
+        
+        for t in trade_log:
+            dt = t['Date'].strftime("%Y-%m-%d") if pd.notnull(t['Date']) else "Unknown"
+            action = t['Action']
+            asset = t['Asset']
+            buy_price = f"${t['Entry']:.2f}" if t['Entry'] else "-"
+            sell_price = f"${t['Exit']:.2f}" if t['Exit'] else "-"
+            
+            action_color = "green" if "BUY" in action else "red"
+            log_table.add_row(dt, f"[{action_color}]{action}[/{action_color}]", asset, buy_price, sell_price)
+            
+        console.print(log_table)
+        console.print("\n")
+                
     # End of simulation. Evaluate Current Portfolio value.
-    console.print(f"[dim]Replayed {len(trade_log)} historical BUY trades based on DB records.[/dim]")
+    console.print(f"[dim]Replayed {len(trade_log)} historical trades based on DB records.[/dim]")
     console.print("[dim]Evaluating current portfolio value from live Yahoo Finance prices...[/dim]\n")
     
     closed_summary = {"TP": 0, "SL": 0}
+    closed_trades_table = Table(title="Risk Management Executions (TP / SL)")
+    closed_trades_table.add_column("Action", style="bold")
+    closed_trades_table.add_column("Asset", style="cyan")
+    closed_trades_table.add_column("Buy Price", justify="right")
+    closed_trades_table.add_column("Sell Price", justify="right")
+    closed_trades_table.add_column("PnL %", justify="right")
+    has_rm_executions = False
     
     # Process Risk Management (TP +50%, SL -20%)
     for uid, pos in list(portfolio.items()):
@@ -177,21 +214,37 @@ def run_simulation():
                 sl_threshold = -10.0
                 tp_mult = 1.50
                 sl_mult = 0.90
+                time_limit_days = 999  # hold indefinitely
             else:
-                tp_threshold = 100.0
-                sl_threshold = -50.0
-                tp_mult = 2.00
-                sl_mult = 0.50
+                tp_threshold = 50.0
+                sl_threshold = -25.0
+                tp_mult = 1.50
+                sl_mult = 0.75
+                time_limit_days = 5  # sell options after 5 days to avoid theta decay
                 
-            if pnl_pct >= tp_threshold:
+            # Time Stop Check
+            days_held = (pd.Timestamp.utcnow() - pos['date']).days
+            
+            if days_held > time_limit_days:
+                # Sell at current market price because time limit reached
+                cash += pos['shares'] * cur_price
+                closed_summary['SL'] += 1  # count as an exit
+                closed_trades_table.add_row("[yellow]TIME STOP[/yellow]", pos['ticker'], f"${pos['entry_price']:.2f}", f"${cur_price:.2f}", f"[{'green' if pnl_pct >= 0 else 'red'}]{pnl_pct:.1f}%[/]")
+                has_rm_executions = True
+                del portfolio[uid]
+            elif pnl_pct >= tp_threshold:
                 exit_price = pos['entry_price'] * tp_mult
                 cash += pos['shares'] * exit_price
                 closed_summary['TP'] += 1
+                closed_trades_table.add_row("[green]TAKE PROFIT[/green]", pos['ticker'], f"${pos['entry_price']:.2f}", f"${exit_price:.2f}", f"[green]+{tp_threshold:.1f}%[/green]")
+                has_rm_executions = True
                 del portfolio[uid]
             elif pnl_pct <= sl_threshold:
                 exit_price = pos['entry_price'] * sl_mult
                 cash += pos['shares'] * exit_price
                 closed_summary['SL'] += 1
+                closed_trades_table.add_row("[red]STOP LOSS[/red]", pos['ticker'], f"${pos['entry_price']:.2f}", f"${exit_price:.2f}", f"[red]{sl_threshold:.1f}%[/red]")
+                has_rm_executions = True
                 del portfolio[uid]
             else:
                 pos['current_price'] = cur_price
@@ -200,8 +253,9 @@ def run_simulation():
             pos['current_price'] = pos['entry_price']
             pos['pnl_pct'] = 0.0
             
-    if closed_summary['TP'] > 0 or closed_summary['SL'] > 0:
-        console.print(f"[bold yellow]Risk Management Executed: {closed_summary['TP']} Take-Profits hit, {closed_summary['SL']} Stop-Losses hit.[/bold yellow]\n")
+    if has_rm_executions:
+        console.print(closed_trades_table)
+        console.print(f"[bold yellow]Risk Management Summary: {closed_summary['TP']} Take-Profits hit, {closed_summary['SL']} Stop-Losses hit.[/bold yellow]\n")
     
     table = Table(title="Open Positions (Paper Trades)")
     table.add_column("Asset", style="cyan")

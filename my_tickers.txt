@@ -11,6 +11,12 @@ GOOG
 SHOP
 COST
 ORCL
+RGTI
+MU
+SPY
+VOO
+VTI
+PLTR
 
 # Canadian Market (TSX)
 DFN.TO
@@ -18,6 +24,7 @@ DSV.TO
 YNVD.TO
 ENB.TO
 YTSL.TO
+TD.TO
 
 # Indian Market (NSE)
 #RELIANCE.NS

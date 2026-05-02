@@ -95,7 +95,7 @@ def scan_options(tickers, min_volume=500, vol_oi_ratio=3.0, min_price=0.05):
     return results
 
 def main():
-    file_path = 'my_tickers.txt'
+    file_path = 'custom_tickers.txt'
     tickers = get_tickers(file_path)
     if not tickers:
         return
@@ -105,7 +105,7 @@ def main():
     # You can adjust the parameters:
     # min_volume: Minimum options contracts traded today
     # vol_oi_ratio: Volume / Open Interest ratio threshold
-    results = scan_options(tickers, min_volume=1000, vol_oi_ratio=3.0)
+    results = scan_options(tickers, min_volume=1000, vol_oi_ratio=1.5)
     
     if not results:
         console.print("\nNo highly unusual options activity found based on current criteria.", style="yellow")

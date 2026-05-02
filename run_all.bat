@@ -21,7 +21,7 @@ python ai_options_scanner.py
 echo.
 
 echo [4/5] Running Trading_App.py Sentiment Scan...
-python trading_app.py --file my_tickers.txt
+python trading_app.py --file custom_tickers.txt
 echo.
 
 echo [5/5] Running Paper_Trader.py..
