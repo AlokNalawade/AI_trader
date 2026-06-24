@@ -61,7 +61,8 @@ def get_current_option_price(ticker, opt_type, strike, exp_date):
         
         # Check if expiration date has passed
         exp = datetime.datetime.strptime(exp_date, "%Y-%m-%d").date()
-        today = datetime.datetime.today().date()
+        import pytz
+        today = datetime.datetime.now(pytz.timezone("US/Eastern")).date()
         
         # intrinsic value estimate
         intrinsic = 0

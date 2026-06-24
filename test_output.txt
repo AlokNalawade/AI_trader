@@ -1,0 +1,2 @@
+Total tickers: 37
+DINO in tickers: False

@@ -149,7 +149,9 @@ def main():
         import sqlite3
         import datetime
         conn = sqlite3.connect("trading_log.db")
-        current_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        import pytz
+        est_tz = pytz.timezone("US/Eastern")
+        current_time = datetime.datetime.now(est_tz).strftime("%Y-%m-%d %H:%M:%S")
         for r in results[:50]:
             r["scan_time"] = current_time
             

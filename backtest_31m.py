@@ -11,6 +11,33 @@ if sys.platform == 'win32':
     sys.stdout.reconfigure(encoding='utf-8')
 
 console = Console()
+import signal
+
+def global_timeout(signum, frame):
+    raise SystemExit("CRITICAL: Script exceeded maximum runtime limit (25 mins). Force killing to prevent zombie processes.")
+signal.signal(signal.SIGALRM, global_timeout)
+signal.alarm(1500)
+
+# Publishing function (same as in pattern_scanner)
+def publish_to_wordpress(html_content):
+    """Publishes the HTML fragment directly to a WordPress page via REST API."""
+    import requests
+    import urllib3
+    console = Console()
+    WP_URL = 'https://quarx.ca/index.php?rest_route=/wp/v2/pages/572'
+    WP_USERNAME = 'REDACTED_WP_USER'
+    WP_APP_PASSWORD = 'REDACTED_WP_APP_PASSWORD'
+    console.print('[cyan]Publishing backtest results to WordPress (quarx.ca)...[/cyan]')
+    wp_block_content = f'<!-- wp:html -->\n{html_content}\n<!-- /wp:html -->'
+    data = {'content': wp_block_content}
+    try:
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        response = requests.post(WP_URL, json=data, auth=(WP_USERNAME, WP_APP_PASSWORD), verify=False, timeout=30)
+        response.raise_for_status()
+        console.print('[bold green]Successfully updated WordPress page![/bold green]')
+    except Exception as e:
+        response_text = getattr(response, 'text', '') if 'response' in locals() else 'No response object'
+        console.print(f'[bold red]Error publishing to WordPress: {e}\nResponse body: {response_text}[/bold red]')
 DB_NAME = "trading_log.db"
 
 def evaluate_open_patterns():
@@ -49,6 +76,7 @@ def evaluate_open_patterns():
     
     closed_count = 0
     results_table = Table(title="Evaluated Patterns (31-Min Window)", show_header=True, header_style="bold magenta")
+    results_table.add_column("Eval Time", style="dim", justify="center")
     results_table.add_column("Ticker", style="bold")
     results_table.add_column("Pattern")
     results_table.add_column("Action")
@@ -57,6 +85,8 @@ def evaluate_open_patterns():
     results_table.add_column("Duration (Mins)", justify="right")
 
     cursor = conn.cursor()
+    eval_timestamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    closed_data = []  # Collect closed trade info for publishing
 
     for _, row in df_open.iterrows():
         trade_id = row['id']
@@ -185,6 +215,7 @@ def evaluate_open_patterns():
             pct_color = "green" if pct_profit > 0 else "red"
             
             results_table.add_row(
+                eval_timestamp,
                 ticker,
                 pattern,
                 action,
@@ -192,6 +223,16 @@ def evaluate_open_patterns():
                 f"[{pct_color}]{pct_profit:.2f}%[/{pct_color}]",
                 str(duration)
             )
+            # Store data for WP publishing
+            closed_data.append({
+                'eval_time': eval_timestamp,
+                'ticker': ticker,
+                'pattern': pattern,
+                'action': action,
+                'outcome': outcome,
+                'profit_pct': pct_profit,
+                'duration': duration
+            })
             
         except Exception as e:
             # console.print(f"Error evaluating {ticker}: {e}")
@@ -203,6 +244,23 @@ def evaluate_open_patterns():
     if closed_count > 0:
         console.print(results_table)
         console.print(f"[bold cyan]Successfully evaluated and CLOSED {closed_count} patterns![/bold cyan]")
+        # Generate simple HTML summary
+        rows_html = ''
+        for d in closed_data:
+            rows_html += f"<tr><td>{d['ticker']}</td><td>{d['pattern']}</td><td>{d['action']}</td><td>{d['outcome']}</td><td>{d['profit_pct']:.2f}%</td><td>{d['duration']}</td></tr>"
+        html_content = f"""
+        <style>
+            table {{ width: 100%; border-collapse: collapse; }}
+            th, td {{ border: 1px solid #444; padding: 8px; text-align: left; }}
+            th {{ background: #111; color: #fff; }}
+        </style>
+        <h2>Backtest 31‑Minute Results</h2>
+        <table>
+            <thead><tr><th>Ticker</th><th>Pattern</th><th>Action</th><th>Outcome</th><th>Profit %</th><th>Duration (min)</th></tr></thead>
+            <tbody>{rows_html}</tbody>
+        </table>
+        """
+        publish_to_wordpress(html_content)
     else:
         console.print("[yellow]No patterns have completed their 31-minute window yet. Try again later![/yellow]")
 

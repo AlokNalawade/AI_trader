@@ -175,7 +175,7 @@ def update_pnl(conn):
 
 def log_signal(conn, ticker, exchange, price, ai_result, rsi, macd, ema_50, ema_200, action):
     cursor = conn.cursor()
-    tz = pytz.timezone("UTC")
+    tz = pytz.timezone("US/Eastern")
     now = datetime.datetime.now(tz)
     
     cursor.execute("""

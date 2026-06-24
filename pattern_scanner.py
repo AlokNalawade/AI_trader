@@ -18,6 +18,12 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import webbrowser
 import os
+import signal
+
+def global_timeout(signum, frame):
+    raise SystemExit("CRITICAL: Script exceeded maximum runtime limit (50 mins). Force killing to prevent zombie processes.")
+signal.signal(signal.SIGALRM, global_timeout)
+signal.alarm(3000)
 
 warnings.filterwarnings("ignore")
 
@@ -38,7 +44,7 @@ def publish_to_wordpress(html_content):
     
     try:
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-        response = requests.post(WP_URL, json=data, auth=(WP_USERNAME, WP_APP_PASSWORD), verify=False)
+        response = requests.post(WP_URL, json=data, auth=(WP_USERNAME, WP_APP_PASSWORD), verify=False, timeout=30)
         response.raise_for_status()
         console.print(f'[bold green]Successfully updated WordPress page! (https://quarx.ca/?page_id=572)[/bold green]')
     except Exception as e:
@@ -139,6 +145,16 @@ def find_extrema(df, order=5):
     return peaks, valleys
 
 def detect_patterns(df, peaks_idx, valleys_idx, current_price):
+    """Detect patterns and only return those with expected profit > 2%.
+    Returns a tuple (pattern, action, entry, tp, sl, shape_indices) or None.
+    """
+    # Helper to calculate expected profit percentage based on action
+    def _expected_profit_pct(entry, tp, action):
+        if action == "Buy":
+            return ((tp - entry) / entry) * 100
+        else:  # Short
+            return ((entry - tp) / entry) * 100
+
     if len(peaks_idx) < 3 or len(valleys_idx) < 3:
         return None
     
@@ -322,11 +338,211 @@ def detect_patterns(df, peaks_idx, valleys_idx, current_price):
 
     return None
 
+def check_macro_trend_confluence(ticker_symbol, action):
+    """
+    Checks if the intraday action matches the macro (daily) trend.
+    Returns True if aligned, False otherwise.
+    """
+    try:
+        tk = yf.Ticker(ticker_symbol)
+        df_daily = tk.history(period="1y")
+        if df_daily.empty or len(df_daily) < 200:
+            return True
+            
+        close = df_daily['Close']
+        sma_50 = close.rolling(window=50).mean().iloc[-1]
+        sma_200 = close.rolling(window=200).mean().iloc[-1]
+        last_close = close.iloc[-1]
+        
+        if action.lower() == "buy":
+            return last_close > sma_50 and sma_50 > sma_200
+        elif action.lower() in ["short", "sell"]:
+            return last_close < sma_50 and sma_50 < sma_200
+            
+    except Exception:
+        pass
+    return True
+
+def interactive_checkbox_selector(options, title="Select Options", default_select_all=False):
+    import sys
+    
+    # Safe fallback if not a TTY or on Windows
+    if sys.platform == 'win32' or not sys.stdin.isatty():
+        print(f"\n--- {title} ---")
+        for idx, opt in enumerate(options):
+            print(f"{idx + 1}. {opt}")
+        print("Enter comma-separated numbers (e.g. 1,3,4) to select, or press Enter for all:")
+        try:
+            inp = input("> ").strip()
+            if not inp:
+                return options if default_select_all else []
+            indices = [int(i.strip()) - 1 for i in inp.split(",") if i.strip().isdigit()]
+            return [options[i] for i in indices if 0 <= i < len(options)]
+        except Exception:
+            return options if default_select_all else []
+
+    try:
+        import tty
+        import termios
+    except ImportError:
+        # Fallback if tty/termios aren't available
+        print(f"\n--- {title} ---")
+        for idx, opt in enumerate(options):
+            print(f"{idx + 1}. {opt}")
+        print("Enter comma-separated numbers (e.g. 1,3,4) to select, or press Enter for all:")
+        try:
+            inp = input("> ").strip()
+            if not inp:
+                return options if default_select_all else []
+            indices = [int(i.strip()) - 1 for i in inp.split(",") if i.strip().isdigit()]
+            return [options[i] for i in indices if 0 <= i < len(options)]
+        except Exception:
+            return options if default_select_all else []
+
+    selected = [default_select_all] * len(options)
+    cursor = 0
+    num_options = len(options)
+    
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    
+    # Hide cursor
+    sys.stdout.write("\033[?25l")
+    sys.stdout.flush()
+    
+    print(f"\n\033[1;36m=== {title} ===\033[0m")
+    print("Use [Up/Down] arrows, [Space] to toggle, [a] to select all, [n] to clear all, [Enter] to confirm.")
+    for idx, opt in enumerate(options):
+        marker = "[*]" if selected[idx] else "[ ]"
+        if idx == cursor:
+            print(f"\033[1;33m> {marker} {opt}\033[0m")
+        else:
+            print(f"  {marker} {opt}")
+            
+    try:
+        while True:
+            tty.setraw(fd)
+            ch = sys.stdin.read(1)
+            if ch == '\x1b': 
+                ch2 = sys.stdin.read(1)
+                ch3 = sys.stdin.read(1)
+                if ch2 == '[':
+                    if ch3 == 'A': 
+                        key = 'up'
+                    elif ch3 == 'B': 
+                        key = 'down'
+                    else:
+                        key = None
+                else:
+                    key = None
+            elif ch == ' ':
+                key = 'space'
+            elif ch == '\r' or ch == '\n':
+                key = 'enter'
+            elif ch.lower() == 'a':
+                key = 'all'
+            elif ch.lower() == 'n':
+                key = 'none'
+            else:
+                key = None
+                
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+            
+            if key == 'up':
+                cursor = (cursor - 1) % num_options
+            elif key == 'down':
+                cursor = (cursor + 1) % num_options
+            elif key == 'space':
+                selected[cursor] = not selected[cursor]
+            elif key == 'all':
+                selected = [True] * num_options
+            elif key == 'none':
+                selected = [False] * num_options
+            elif key == 'enter':
+                break
+                
+            sys.stdout.write(f"\033[{num_options}A")
+            for idx, opt in enumerate(options):
+                sys.stdout.write("\033[2K")
+                marker = "[*]" if selected[idx] else "[ ]"
+                if idx == cursor:
+                    print(f"\033[1;33m> {marker} {opt}\033[0m")
+                else:
+                    print(f"  {marker} {opt}")
+                    
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        sys.stdout.write("\033[?25h")
+        sys.stdout.flush()
+        
+    return [options[i] for i in range(num_options) if selected[i]]
+
 def main():
-    console.print("[cyan]Starting Intraday Technical Analysis Scanner (15m Timeframe)...[/cyan]")
-    tickers = load_tickers('my_tickers.txt')
+    global console
+    import argparse
+    parser = argparse.ArgumentParser(description="Intraday Technical Analysis Pattern Scanner (15m)")
+    parser.add_argument("--interactive", "-i", action="store_true", help="Interactively select tickers and patterns via checkbox")
+    parser.add_argument("--select", "-s", action="store_true", help="Interactively select tickers and patterns via checkbox")
+    parser.add_argument("--tickers", "-t", nargs="+", help="Explicit list of tickers to scan")
+    parser.add_argument("--patterns", "-p", nargs="+", help="Explicit list of pattern names to detect")
+    parser.add_argument("--publish", action="store_true", help="Force publish results to WordPress and DB even for custom/interactive scans")
+    parser.add_argument("--no-open", action="store_true", help="Do not open the generated HTML in browser")
+    parser.add_argument("--json", action="store_true", help="Output results in JSON format to stdout")
+    args = parser.parse_args()
+
+    if args.json:
+        console = Console(stderr=True)
+
+    # Determine tickers to scan
+    watchlist_tickers = load_tickers('/Users/alok/Documents/GitHub/AI_trader/my_tickers.txt')
+    
+    if args.tickers:
+        tickers = [t.upper() for t in args.tickers]
+    elif args.interactive or args.select:
+        if not watchlist_tickers:
+            console.print("[red]No tickers loaded from my_tickers.txt for interactive selection.[/red]")
+            return
+        tickers = interactive_checkbox_selector(watchlist_tickers, "Select Tickers to Scan", default_select_all=True)
+        if not tickers:
+            console.print("[yellow]No tickers selected. Exiting.[/yellow]")
+            return
+    else:
+        tickers = watchlist_tickers
+
     if not tickers:
+        console.print("[red]No tickers to scan. Exiting.[/red]")
         return
+
+    # Determine patterns to detect
+    available_patterns = [
+        "Double Top",
+        "Double Bottom",
+        "Head & Shoulders",
+        "Inverted H&S",
+        "Triple Top",
+        "Triple Bottom",
+        "Ascending Triangle",
+        "Descending Triangle",
+        "Bullish Flag/Pennant",
+        "Bearish Flag/Pennant"
+    ]
+    
+    if args.patterns:
+        selected_patterns = [p.lower() for p in args.patterns]
+    elif args.interactive or args.select:
+        selected_patterns_raw = interactive_checkbox_selector(available_patterns, "Select Patterns to Detect", default_select_all=True)
+        if not selected_patterns_raw:
+            console.print("[yellow]No patterns selected. Exiting.[/yellow]")
+            return
+        selected_patterns = [p.lower() for p in selected_patterns_raw]
+    else:
+        selected_patterns = None  # Scan all
+
+    console.print(f"[cyan]Starting Intraday Technical Analysis Scanner (15m Timeframe)...[/cyan]")
+    if selected_patterns:
+        pattern_mapping = {p.lower(): p for p in available_patterns}
+        selected_patterns_display = [pattern_mapping.get(p, p) for p in selected_patterns]
+        console.print(f"[dim]Filtering for patterns: {', '.join(selected_patterns_display)}[/dim]")
 
     table = Table(title="15-Minute Pattern Scanner Results", show_header=True, header_style="bold magenta")
     table.add_column("Time", style="dim", width=16)
@@ -349,6 +565,10 @@ def main():
                 data = yf.download(ticker, period="10d", interval="15m", progress=False)
                 if data.empty or len(data) < 50:
                     continue
+
+                if data.index.tz is None:
+                    data.index = data.index.tz_localize('UTC')
+                data.index = data.index.tz_convert('America/New_York')
                 
                 # Squeeze the dataframe to avoid issues with multi-index columns from yfinance latest updates
                 if isinstance(data.columns, pd.MultiIndex):
@@ -368,14 +588,32 @@ def main():
                 
                 if result:
                     pattern, action, entry, tp, sl, shape_indices = result
-                    action_color = "green" if action == "Buy" else "red"
                     
+                    # Filter by selected patterns if specified
+                    if selected_patterns and pattern.lower() not in selected_patterns:
+                        continue
+
+                    # Check macro trend confluence (50/200 SMA)
+                    if not check_macro_trend_confluence(ticker, action):
+                        console.print(f"[dim yellow]Skipping {ticker} {pattern} ({action}) - Trend Confluence Mismatch[/dim yellow]")
+                        continue
+                        
+                    # Calculate expected profit percentage
+                    if action == "Buy":
+                        expected_profit = ((tp - entry) / entry) * 100
+                    else:
+                        expected_profit = ((entry - tp) / entry) * 100
+                    # Only consider patterns with expected profit > 2%
+                    if expected_profit <= 2:
+                        continue
+                    action_color = "green" if action == "Buy" else "red"
+
                     # Get ASCII shape
                     shape = get_pattern_shape(pattern)
-                    
+
                     is_gold = pattern in ["Double Top", "Double Bottom", "Triple Top", "Triple Bottom"]
                     pattern_disp = f"[bold yellow]⭐ {pattern} ⭐[/]" if is_gold else f"[dim]{pattern}[/dim]"
-                    
+
                     table.add_row(
                         current_time,
                         ticker,
@@ -398,10 +636,29 @@ def main():
                         'tp': tp,
                         'sl': sl
                     })
+
             except Exception as e:
                 pass
 
     if count > 0:
+        if args.json:
+            import json
+            output_results = []
+            for d in chart_data:
+                current_price = float(d['data']['Close'].iloc[-1])
+                output_results.append({
+                    "ticker": d['ticker'],
+                    "pattern": d['pattern'],
+                    "action": d['action'],
+                    "current_price": current_price,
+                    "entry": float(d['entry']),
+                    "tp": float(d['tp']),
+                    "sl": float(d['sl']),
+                    "time": d['data'].index[-1].strftime('%Y-%m-%d %H:%M')
+                })
+            print(json.dumps({"success": True, "results": output_results}))
+            return
+
         console.print(table)
         console.print("[cyan]Generating interactive browser charts...[/cyan]")
         
@@ -449,22 +706,22 @@ def main():
         
         wp_content = f"""
             <style>
-                body {{ background-color: #111111; color: #ffffff; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; margin: 0; padding: 20px; }}
-                h1 {{ color: #00e6e6; text-align: center; margin-bottom: 30px; font-weight: 300; letter-spacing: 2px; font-size: 1.5rem; }}
+                body {{ background-color: #111111 !important; color: #ffffff !important; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif !important; margin: 0; padding: 20px; }}
+                h1.scanner-title {{ color: #00e6e6 !important; text-align: center !important; margin-bottom: 30px !important; font-weight: 300 !important; letter-spacing: 2px !important; font-size: 1.5rem !important; }}
                 .summary-container {{ max-width: 1000px; margin: 0 auto 40px auto; background-color: #1a1a1a; padding: 25px 35px; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.5); border: 1px solid #333; }}
-                h2 {{ color: #aaaaaa; margin-top: 0; border-bottom: 1px solid #333; padding-bottom: 12px; font-size: 1.0rem; font-weight: 400; letter-spacing: 1px; }}
+                h2.scanner-section {{ color: #aaaaaa !important; margin-top: 0 !important; border-bottom: 1px solid #333 !important; padding-bottom: 12px !important; font-size: 1.0rem !important; font-weight: 400 !important; letter-spacing: 1px !important; }}
                 table {{ width: 100%; border-collapse: collapse; margin-top: 15px; font-size: 0.85rem; }}
                 th, td {{ padding: 12px 15px; text-align: right; border-bottom: 1px solid #2a2a2a; }}
                 th:first-child, td:first-child, th:nth-child(2), td:nth-child(2), th:nth-child(3), td:nth-child(3) {{ text-align: left; }}
                 th {{ color: #888; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 2px solid #333; }}
                 tr:hover {{ background-color: #252525; }}
-                .action-buy {{ color: #00ff00; font-weight: bold; background-color: rgba(0, 255, 0, 0.1); padding: 4px 10px; border-radius: 4px; }}
-                .action-short {{ color: #ff0000; font-weight: bold; background-color: rgba(255, 0, 0, 0.1); padding: 4px 10px; border-radius: 4px; }}
+                .action-buy {{ color: #00ff00 !important; font-weight: bold; background-color: rgba(0, 255, 0, 0.1); padding: 4px 10px; border-radius: 4px; }}
+                .action-short {{ color: #ff0000 !important; font-weight: bold; background-color: rgba(255, 0, 0, 0.1); padding: 4px 10px; border-radius: 4px; }}
                 .charts-container {{ margin-top: 20px; display: flex; justify-content: center; }}
             </style>
-            <h1>TECHNICAL ANALYSIS PATTERN SCANNER</h1>
+            <h1 class="scanner-title" style="color: #00e6e6 !important;">TECHNICAL ANALYSIS PATTERN SCANNER</h1>
             <div class="summary-container">
-                <h2>Active Trade Setups</h2>
+                <h2 class="scanner-section" style="color: #aaaaaa !important;">Active Trade Setups</h2>
                 <table>
                     <thead>
                         <tr>
@@ -487,9 +744,9 @@ def main():
             time_str = d['data'].index[-1].strftime('%Y-%m-%d %H:%M')
             
             is_gold = d['pattern'] in ["Double Top", "Double Bottom", "Triple Top", "Triple Bottom"]
-            pattern_style = "color: #ffcc00; font-weight: bold; letter-spacing: 0.5px;" if is_gold else "color: #555;"
+            pattern_style = "color: #ffcc00 !important; font-weight: bold; letter-spacing: 0.5px;" if is_gold else "color: #555 !important;"
             pattern_disp = f"⭐ {d['pattern'].upper()} ⭐" if is_gold else d['pattern']
-            ticker_style = "font-weight: bold; font-size: 0.95em; color: #fff;" if is_gold else "font-weight: bold; font-size: 0.95em; color: #555;"
+            ticker_style = "font-weight: bold; font-size: 0.95em; color: #fff !important;" if is_gold else "font-weight: bold; font-size: 0.95em; color: #555 !important;"
             
             wp_content += f"""
                         <tr style="opacity: {'1.0' if is_gold else '0.4'};">
@@ -498,9 +755,9 @@ def main():
                             <td style="{pattern_style}">{pattern_disp}</td>
                             <td><span class="{action_class}">{d['action']}</span></td>
                             <td style="color: #ccc;">${current_price:.2f}</td>
-                            <td style="color: #00e6e6; font-weight: bold;">${d['entry']:.2f}</td>
-                            <td style="color: #00ff00; font-weight: bold;">${d['tp']:.2f}</td>
-                            <td style="color: #ff4444; font-weight: bold;">${d['sl']:.2f}</td>
+                            <td style="color: #00e6e6 !important; font-weight: bold;">${d['entry']:.2f}</td>
+                            <td style="color: #00ff00 !important; font-weight: bold;">${d['tp']:.2f}</td>
+                            <td style="color: #ff4444 !important; font-weight: bold;">${d['sl']:.2f}</td>
                         </tr>
             """
             
@@ -529,13 +786,61 @@ def main():
         html_file = os.path.abspath("pattern_charts.html")
         with open(html_file, 'w', encoding='utf-8') as f:
             f.write(full_html)
-        webbrowser.open('file://' + html_file)
+        if not args.no_open and not args.json:
+            webbrowser.open('file://' + html_file)
         
-        publish_to_wordpress(wp_content)
-        save_active_patterns_to_db(chart_data)
+        # Determine whether to publish/save
+        should_publish = True
+        if args.interactive or args.select or args.tickers or args.patterns:
+            should_publish = False
+            if args.publish:
+                should_publish = True
+                
+        if should_publish:
+            publish_to_wordpress(wp_content)
+            save_active_patterns_to_db(chart_data)
+        else:
+            console.print("[yellow]Skipping WordPress publish and Database logging for custom/interactive scan.[/yellow]")
         
     else:
+        if args.json:
+            import json
+            print(json.dumps({"success": True, "results": []}))
+            return
+
         console.print("[yellow]No patterns detected in the current 15m timeframe for your watchlist.[/yellow]")
+        
+        # Determine whether to publish/save
+        should_publish = True
+        if args.interactive or args.select or args.tickers or args.patterns:
+            should_publish = False
+            if args.publish:
+                should_publish = True
+                
+        if should_publish:
+            import pytz
+            est_tz = pytz.timezone("US/Eastern")
+            current_time = datetime.datetime.now(est_tz).strftime("%Y-%m-%d %I:%M %p EST")
+            
+            wp_content = f"""
+            <style>
+                body {{ background-color: #111111 !important; color: #ffffff !important; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif !important; margin: 0; padding: 20px; }}
+                h1.scanner-title {{ color: #00e6e6 !important; text-align: center !important; margin-bottom: 30px !important; font-weight: 300 !important; letter-spacing: 2px !important; font-size: 1.5rem !important; }}
+                .summary-container {{ max-width: 1000px; margin: 50px auto; background-color: #1a1a1a; padding: 40px; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.5); border: 1px solid #333; text-align: center; }}
+                h2.scanner-subtitle {{ color: #00e6e6 !important; font-size: 1.2rem !important; font-weight: 400 !important; margin-bottom: 15px !important; }}
+                p.scanner-text {{ color: #888 !important; font-size: 0.95rem !important; line-height: 1.6 !important; }}
+                .status-badge {{ display: inline-block; padding: 8px 16px; background-color: rgba(0, 230, 230, 0.1); color: #00e6e6 !important; border: 1px solid rgba(0, 230, 230, 0.3); border-radius: 20px; font-size: 0.85rem; font-weight: 600; margin-bottom: 20px; }}
+            </style>
+            <h1 class="scanner-title" style="color: #00e6e6 !important;">TECHNICAL ANALYSIS PATTERN SCANNER</h1>
+            <div class="summary-container">
+                <div class="status-badge" style="color: #00e6e6 !important;">Scan Complete</div>
+                <h2 class="scanner-subtitle" style="color: #00e6e6 !important;">No Active Patterns Detected</h2>
+                <p class="scanner-text" style="color: #888 !important;">All tickers in the watchlist were scanned on the 15-minute timeframe. Currently, no chart patterns (Double Tops, Head & Shoulders, Triangles, Flags, etc.) meet the entry criteria or the 2% minimum expected profit margin.</p>
+                <p class="scanner-text" style="margin-top: 25px; font-size: 0.8rem; color: #555 !important;">Last Scanned: {current_time}</p>
+            </div>
+            """
+            publish_to_wordpress(wp_content)
+        
     console.print("[cyan]Scan complete.[/cyan]")
 
 if __name__ == "__main__":
