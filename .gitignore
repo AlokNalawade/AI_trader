@@ -1,6 +1,16 @@
 *.db
 *.pkl
 __pycache__/
+*.py[cod]
+.pytest_cache/
 scratch_*.py
 *.log
 *.html
+questrade_token.json
+*_token.json
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+reports/

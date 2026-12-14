@@ -18,38 +18,18 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import webbrowser
 import os
-import signal
+from runtime_utils import start_watchdog_timer
 
-def global_timeout(signum, frame):
-    raise SystemExit("CRITICAL: Script exceeded maximum runtime limit (50 mins). Force killing to prevent zombie processes.")
-signal.signal(signal.SIGALRM, global_timeout)
-signal.alarm(3000)
+_watchdog = start_watchdog_timer(3000, "Script exceeded maximum runtime limit (50 mins).")
 
 warnings.filterwarnings("ignore")
 
-def publish_to_wordpress(html_content):
-    """Publishes the HTML fragment directly to a WordPress page via REST API."""
-    import requests
-    import urllib3
-    from rich.console import Console
-    console = Console()
-    
-    WP_URL = 'https://quarx.ca/index.php?rest_route=/wp/v2/pages/572'
-    WP_USERNAME = 'REDACTED_WP_USER'
-    WP_APP_PASSWORD = 'REDACTED_WP_APP_PASSWORD'
-    console.print('[cyan]Publishing dashboard to WordPress (quarx.ca)...[/cyan]')
-    
-    wp_block_content = f'<!-- wp:html -->\n{html_content}\n<!-- /wp:html -->'
-    data = {'content': wp_block_content}
-    
-    try:
-        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-        response = requests.post(WP_URL, json=data, auth=(WP_USERNAME, WP_APP_PASSWORD), verify=False, timeout=30)
-        response.raise_for_status()
-        console.print(f'[bold green]Successfully updated WordPress page! (https://quarx.ca/?page_id=572)[/bold green]')
-    except Exception as e:
-        response_text = getattr(response, 'text', '') if 'response' in locals() else 'No response object'
-        console.print(f'[bold red]Error publishing to WordPress: {e}\nResponse body: {response_text}[/bold red]')
+def save_local_report(html_content, filename="reports/pattern_scanner_report.html"):
+    """Saves the HTML fragment locally instead of publishing externally."""
+    os.makedirs(os.path.dirname(filename), exist_ok=True)
+    with open(filename, "w", encoding="utf-8") as f:
+        f.write(html_content)
+    Console().print(f'[bold green]Saved local pattern scanner report to {filename}[/bold green]')
 
 console = Console()
 
@@ -797,10 +777,10 @@ def main():
                 should_publish = True
                 
         if should_publish:
-            publish_to_wordpress(wp_content)
+            save_local_report(wp_content)
             save_active_patterns_to_db(chart_data)
         else:
-            console.print("[yellow]Skipping WordPress publish and Database logging for custom/interactive scan.[/yellow]")
+            console.print("[yellow]Skipping local report and Database logging for custom/interactive scan.[/yellow]")
         
     else:
         if args.json:
@@ -839,7 +819,7 @@ def main():
                 <p class="scanner-text" style="margin-top: 25px; font-size: 0.8rem; color: #555 !important;">Last Scanned: {current_time}</p>
             </div>
             """
-            publish_to_wordpress(wp_content)
+            save_local_report(wp_content)
         
     console.print("[cyan]Scan complete.[/cyan]")
 

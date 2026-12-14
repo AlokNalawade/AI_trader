@@ -12,11 +12,13 @@ import json
 import argparse
 import ftplib
 from io import BytesIO
-import signal
 import os
 import numpy as np
 import time
 import warnings
+from runtime_utils import start_watchdog_timer, cancel_watchdog_timer
+from providers import OptionsDataProvider, get_default_provider
+from scoring import compute_contract_anomaly_score, classify_underlying_context
 
 # Disable HF warning and telemetry
 os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
@@ -39,11 +41,6 @@ except ImportError:
     pass
 import plotly.graph_objects as go
 import plotly.io as pio
-
-def global_timeout(signum, frame):
-    raise SystemExit("CRITICAL: Script exceeded maximum runtime limit (3 hours). Force killing to prevent zombie processes.")
-signal.signal(signal.SIGALRM, global_timeout)
-signal.alarm(10800)
 
 console = Console()
 
@@ -78,13 +75,11 @@ def get_dynamic_tickers():
         ]
         
         headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-        import urllib3
-        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-        
+
         try:
             for url in urls:
                 try:
-                    response = requests.get(url, headers=headers, verify=False, timeout=30)
+                    response = requests.get(url, headers=headers, timeout=30)
                     response.raise_for_status()
                     
                     import io
@@ -133,10 +128,8 @@ def get_nasdaq_tickers():
     console.print("Fetching NASDAQ/NYSE master list from HTTP server (8,000+ tickers)...", style="cyan")
     try:
         import pandas as pd
-        import urllib3
-        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-        
-        # Using a reliable HTTPS source to bypass FTP corporate firewalls
+
+        # Using a reliable HTTPS source to bypass corporate firewalls
         url_nasdaq = 'https://datahub.io/core/nasdaq-listings/r/nasdaq-listed-symbols.csv'
         url_nyse = 'https://datahub.io/core/nyse-other-listings/r/nyse-listed.csv'
         
@@ -150,125 +143,92 @@ def get_nasdaq_tickers():
         console.print(f"[red]HTTP fetch failed: {e}[/red]")
         return []
 
-def detect_whale_print(contract_symbol):
+def detect_candle_volume_concentration(contract_symbol, provider: OptionsDataProvider = None):
     """
-    Fetches intraday minute data for an options contract to determine if the volume 
-    occurred in a single massive spike (Block/Sweep) or spread out (Drip).
-    Now upgraded to use Questrade API since Yahoo Finance broke their options history!
+    Classify 1-minute option candle volume concentration.
+
+    NOTE: A large 1-minute candle concentration does NOT prove institutional sweep
+    execution; reliable sweep detection requires trade-by-trade execution data.
     """
-    if os.path.exists("questrade_token.json"):
-        try:
-            import questrade_api
-            return questrade_api.check_whale_or_drip(contract_symbol)
-        except Exception:
-            pass
-            
-    # Fallback to yfinance if Questrade is not configured
+    if provider is None:
+        provider = get_default_provider()
     try:
-        opt_tk = yf.Ticker(contract_symbol)
-        hist = opt_tk.history(period='1d', interval='1m')
-        if hist.empty or 'Volume' not in hist.columns:
-            return "UNKNOWN"
-            
-        total_vol = hist['Volume'].sum()
-        if total_vol == 0:
-            return "UNKNOWN"
-            
-        max_vol = hist['Volume'].max()
-        if max_vol / total_vol >= 0.5:
-            return "WHALE 🐋"
-        else:
-            return "DRIP 💧"
+        return provider.get_intraday_volume_profile(contract_symbol)
     except Exception:
         return "UNKNOWN"
 
-def analyze_ticker(ticker_symbol, min_volume=500, vol_oi_ratio=2.0, min_price=0.05, max_price=100.0):
+
+def detect_whale_print(contract_symbol):
+    """Backward-compatible wrapper for detect_candle_volume_concentration."""
+    return detect_candle_volume_concentration(contract_symbol)
+
+def analyze_ticker(
+    ticker_symbol,
+    min_volume=500,
+    vol_oi_ratio=2.0,
+    min_price=0.05,
+    max_price=100.0,
+    provider: OptionsDataProvider = None,
+):
     """
-    Analyzes option chains for a single ticker.
+    Analyze option chains for a single ticker independently of stock-volume anomalies.
+    Preserves all qualifying contracts with composite anomaly scores and underlying context.
     """
+    if provider is None:
+        provider = get_default_provider()
+
     unusual_options = []
     try:
-        tk = yf.Ticker(ticker_symbol)
-        
-        try:
-            stock_price = tk.fast_info['lastPrice']
-            import pandas as pd
-            if pd.isna(stock_price) or not stock_price:
-                raise ValueError("fast_info failed")
-        except:
-            try:
-                hist = tk.history(period="1d")
-                stock_price = hist['Close'].iloc[-1] if not hist.empty else 0.0
-            except:
-                stock_price = 0.0
-                
-        expirations = tk.options
-        
+        snapshot = provider.get_underlying_snapshot(ticker_symbol)
+        stock_price = snapshot.price
+        earnings_date = snapshot.earnings_date
+        underlying_context = classify_underlying_context(snapshot)
+
+        expirations = provider.get_expirations(ticker_symbol)
         if not expirations:
             return unusual_options
-            
-        earnings_date = "Unknown"
-        earnings_fetched = False
-            
-        # Check all expirations to catch LEAPs
+
+        # Check all expirations to catch LEAPs as well as near-term flow
         for exp in expirations:
-            opt = tk.option_chain(exp)
-            
+            opt = provider.get_option_chain(ticker_symbol, exp)
+
             for opt_type, df in [("CALL", opt.calls), ("PUT", opt.puts)]:
                 if df.empty:
                     continue
-                
+
                 df = df.fillna(0)
-                # Calculate estimated premium for each option row
                 df['est_premium'] = df['volume'] * df['lastPrice'] * 100
-                
+
                 # Formula for unusual activity (with liquidity and bid-ask spread filters)
                 unusual = df[
                     (df['lastPrice'] >= min_price) &
-                    (df['bid'] > 0) & 
-                    (df['ask'] > 0) & 
+                    (df['bid'] > 0) &
+                    (df['ask'] > 0) &
                     (
-                        (((df['ask'] - df['bid']) / df['ask']) <= 0.20) | 
+                        (((df['ask'] - df['bid']) / df['ask']) <= 0.20) |
                         ((df['ask'] - df['bid']) <= 0.05)
                     ) & (
                         # Condition A: Standard unusual volume relative to open interest
                         ((df['volume'] >= min_volume) & ((df['volume'] / (df['openInterest'] + 1e-9)) >= vol_oi_ratio)) |
-                        # Condition B: Whale block trade (high volume and premium, regardless of existing OI)
+                        # Condition B: High notional block-sized volume regardless of existing OI
                         ((df['volume'] >= 5000) & (df['est_premium'] >= 1000000))
                     )
                 ]
-                
+
                 if max_price is not None:
                     unusual = unusual[unusual['lastPrice'] <= max_price]
-                
-                if not unusual.empty and not earnings_fetched:
-                    try:
-                        cal = tk.calendar
-                        if cal and 'Earnings Date' in cal and cal['Earnings Date']:
-                            dates = cal['Earnings Date']
-                            if isinstance(dates, list) and len(dates) > 0:
-                                earnings_date = dates[0].strftime('%Y-%m-%d')
-                            elif hasattr(dates, 'strftime'):
-                                earnings_date = dates.strftime('%Y-%m-%d')
-                            else:
-                                earnings_date = str(dates)
-                    except:
-                        pass
-                    earnings_fetched = True
-                
+
                 for _, row in unusual.iterrows():
                     oi = int(row['openInterest'])
                     vol = int(row['volume'])
-                    ratio = vol / oi if oi > 0 else vol
-                    
+                    ratio = vol / oi if oi > 0 else float(vol)
                     contract_symbol = row.get('contractSymbol', '')
-                    # NOTE: Whale detection is deferred to the final top-20 phase
-                    # to avoid thousands of extra HTTP calls during the full market scan.
                     exec_type = "PENDING"
-                        
+
                     delta = 0.0
                     gamma = 0.0
                     theta = 0.0
+                    sigma = float(row.get('impliedVolatility', 0.0) or 0.0)
                     try:
                         flag = 'c' if opt_type == 'CALL' else 'p'
                         S = float(stock_price)
@@ -277,12 +237,11 @@ def analyze_ticker(ticker_symbol, min_volume=500, vol_oi_ratio=2.0, min_price=0.
                             exp_date = datetime.datetime.strptime(exp, '%Y-%m-%d')
                             now = datetime.datetime.now()
                             t = (exp_date - now).days / 365.0
-                            if t <= 0: t = 0.001
-                        except:
+                            if t <= 0:
+                                t = 0.001
+                        except Exception:
                             t = 0.1
                         r = 0.04
-                        sigma = float(row['impliedVolatility'])
-                        # Fallback: if yfinance impliedVolatility is 0/missing, calculate using py_vollib
                         if sigma <= 0.01:
                             try:
                                 opt_price = row['lastPrice']
@@ -292,17 +251,29 @@ def analyze_ticker(ticker_symbol, min_volume=500, vol_oi_ratio=2.0, min_price=0.
                                     sigma = iv.implied_volatility(opt_price, S, K, t, r, flag)
                             except Exception:
                                 pass
-                        
+
                         if sigma > 0 and S > 0 and K > 0:
                             delta = greeks.delta(flag, S, K, t, r, sigma)
                             gamma = greeks.gamma(flag, S, K, t, r, sigma)
                             theta = greeks.theta(flag, S, K, t, r, sigma)
                     except Exception:
                         pass
-                    
+
+                    premium = float(vol * row['lastPrice'] * 100)
+                    anomaly_score = compute_contract_anomaly_score(
+                        volume=vol,
+                        open_interest=oi,
+                        premium=premium,
+                        bid=float(row.get('bid', 0)),
+                        ask=float(row.get('ask', 0)),
+                        implied_volatility=sigma,
+                    )
+
                     unusual_options.append({
                         "Ticker": ticker_symbol,
                         "Stock Price": round(stock_price, 2) if stock_price else 0.0,
+                        "UnderlyingRelVol": snapshot.relative_volume,
+                        "UnderlyingContext": underlying_context,
                         "Type": opt_type,
                         "Exp": exp,
                         "Strike": row['strike'],
@@ -316,50 +287,49 @@ def analyze_ticker(ticker_symbol, min_volume=500, vol_oi_ratio=2.0, min_price=0.
                         "Delta": round(delta, 2),
                         "Gamma": round(gamma, 4),
                         "Theta": round(theta, 2),
+                        "AnomalyScore": anomaly_score,
                         "Execution": exec_type,
+                        "DataGranularity": provider.data_granularity,
                         "ContractSymbol": contract_symbol,
-                        "Premium": vol * row['lastPrice'] * 100,
-                        "Earnings": earnings_date
+                        "Premium": premium,
+                        "Earnings": earnings_date,
                     })
     except Exception as e:
         err_str = str(e)
         if any(x in err_str for x in ["Rate limited", "Too Many Requests", "403", "401", "404", "Forbidden"]) or "RateLimitError" in type(e).__name__:
-            console.print(f"[red]Yahoo Finance Blocked/Rate Limited on {ticker_symbol} (Error: {err_str})! Wait a while before scanning again.[/red]")
-        # Silently skip other errors that fail to keep the progress bar clean
-        pass
-        
+            console.print(f"[red]Data provider rate-limited on {ticker_symbol} (Error: {err_str})! Wait a while before scanning again.[/red]")
+
     return unusual_options
 
-def scan_market(tickers, max_price=100.0):
+def scan_market(tickers, max_price=100.0, provider: OptionsDataProvider = None):
     """
-    Scans the market concurrently for extreme speed.
-    Throttled to run in batches of 2 tickers, waiting 1.0 second between each to avoid rate limits.
+    Scan the market concurrently for unusual options activity independently of stock-volume gating.
+    Throttled in batches of 2 tickers to avoid rate limits.
     """
-    import time
+    if provider is None:
+        provider = get_default_provider()
     all_results = []
-    
     total_tickers = len(tickers)
     batch_size = 2
-    
-    # Process concurrently (Reduced to 4 workers to avoid Yahoo Finance IP Bans)
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         for i in range(0, total_tickers, batch_size):
             batch = tickers[i:i+batch_size]
             console.print(f"[cyan]Scanning batch {i//batch_size + 1}/{(total_tickers + batch_size - 1)//batch_size} ({len(batch)} tickers)...[/cyan]")
-            
-            futures = {executor.submit(analyze_ticker, t, max_price=max_price): t for t in batch}
-            
-            for future in track(concurrent.futures.as_completed(futures), total=len(batch), description="Scanning the internet for options data..."):
+
+            futures = {executor.submit(analyze_ticker, t, max_price=max_price, provider=provider): t for t in batch}
+
+            for future in track(concurrent.futures.as_completed(futures), total=len(batch), description="Scanning options chains..."):
                 try:
                     res = future.result()
                     if res:
                         all_results.extend(res)
                 except Exception:
                     continue
-                    
+
             if i + batch_size < total_tickers:
                 time.sleep(1.0)
-                
+
     return all_results
 
 def fetch_headlines(ticker_symbol):
@@ -684,16 +654,8 @@ def get_ai_trade_idea(model, ticker, stock_price, anomalies, headlines, tech_dat
     except Exception as e:
         return {"action": "ERROR", "reason": f"AI Error: {str(e)}"}
 
-def publish_to_wordpress(results, ai_log):
-    """Publishes the HTML fragment directly to a WordPress page via REST API with premium UI."""
-    import requests
-    import urllib3
-    
-    WP_URL = 'https://quarx.ca/index.php?rest_route=/wp/v2/pages/601'
-    WP_USERNAME = 'REDACTED_WP_USER'
-    WP_APP_PASSWORD = 'REDACTED_WP_APP_PASSWORD'
-    console.print('[cyan]Publishing interactive dashboard to WordPress (quarx.ca/?page_id=601)...[/cyan]')
-    
+def save_local_report(results, ai_log, filename="reports/ai_options_report.html"):
+    """Saves the HTML dashboard locally (no external publishing)."""
     css = """
     <style>
         .ai-trader-dashboard { font-family: 'Inter', system-ui, sans-serif; background-color: #0f172a; color: #f8fafc; padding: 20px; border-radius: 12px; }
@@ -715,16 +677,16 @@ def publish_to_wordpress(results, ai_log):
     est_tz = pytz.timezone("US/Eastern")
     current_time = datetime.datetime.now(est_tz).strftime("%Y-%m-%d %I:%M:%S %p")
     
-    html_content = f"<div class='ai-trader-dashboard'>{css}"
+    html_content = f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>AI Options Report</title>{css}</head><body style='background:#020617;margin:0;padding:16px;'><div class='ai-trader-dashboard'>"
     html_content += f"""
     <div style='background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 12px 16px; margin-bottom: 24px; display: flex; justify-content: space-between; align-items: center; font-size: 13px; color: #94a3b8;'>
-        <div>🤖 <strong>AI Options Conviction Engine</strong></div>
+        <div>🤖 <strong>AI Options Conviction Engine (Local-First)</strong></div>
         <div>📅 Last Run: <span style='color: #38bdf8; font-weight: bold;'>{current_time} EST</span></div>
     </div>
     """
     html_content += "<h2>🤖 AI High-Conviction Trades</h2>"
     html_content += "<div class='ai-table-wrapper'><table class='ai-trader-table'>"
-    html_content += "<tr><th>Ticker</th><th>Stock Price</th><th>Strike</th><th>Option Price</th><th>Action</th><th>Target TP/SL</th><th>Reasoning (FinBERT + Llama3)</th><th>Expiry</th></tr>"
+    html_content += "<tr><th>Ticker</th><th>Stock Price</th><th>Strike</th><th>Option Price</th><th>Action</th><th>Target TP/SL</th><th>Reasoning</th><th>Expiry</th></tr>"
     
     for r in ai_log:
         opt_price = r.get('Last Price', 0)
@@ -738,7 +700,7 @@ def publish_to_wordpress(results, ai_log):
             
         tp_sl_html = f"<div style='font-size: 11px; font-weight: 500;'><span style='color: #10b981;'>TP: {r.get('take_profit', 'N/A')}</span><br><span style='color: #f87171;'>SL: {r.get('stop_loss', 'N/A')}</span></div>"
         
-        html_content += f"<tr>"
+        html_content += "<tr>"
         html_content += f"<td><span class='ticker-highlight'>{r['Ticker']}</span></td>"
         html_content += f"<td>${r.get('Stock Price', 0):.2f}</td>"
         html_content += f"<td>${r.get('Strike', 0):.2f}</td>"
@@ -747,18 +709,19 @@ def publish_to_wordpress(results, ai_log):
         html_content += f"<td>{tp_sl_html}</td>"
         html_content += f"<td><div class='ai-reason'>{r['ai_reason']}</div></td>"
         html_content += f"<td>{r['Exp']}</td>"
-        html_content += f"</tr>"
+        html_content += "</tr>"
     html_content += "</table></div>"
     
-    html_content += "<h2>🔥 Unusual Options Volume (Whale Activity)</h2>"
+    html_content += "<h2>🔥 Unusual Options Volume (Chain Snapshot Anomalies)</h2>"
     html_content += "<div class='ai-table-wrapper'><table class='ai-trader-table'>"
-    html_content += "<tr><th>Ticker</th><th>Premium</th><th>Type</th><th>Strike</th><th>Volume/OI</th><th>Delta</th><th>Gamma</th><th>Theta</th><th>Earnings</th></tr>"
-    for r in results[:30]:
+    html_content += "<tr><th>Ticker</th><th>Score</th><th>Context</th><th>Premium</th><th>Type</th><th>Strike</th><th>Volume/OI</th><th>Delta</th><th>Gamma</th><th>Theta</th><th>Earnings</th></tr>"
+    for r in results[:50]:
         premium_str = f"${r.get('Premium', 0):,.0f}"
-        exec_type = r.get('Execution', 'UNKNOWN')
         type_color = "#059669" if r['Type'] == 'CALL' else "#dc2626"
-        html_content += f"<tr>"
+        html_content += "<tr>"
         html_content += f"<td><span class='ticker-highlight'>{r['Ticker']}</span></td>"
+        html_content += f"<td>{r.get('AnomalyScore', 0):.1f}</td>"
+        html_content += f"<td>{r.get('UnderlyingContext', 'Unknown')} ({r.get('UnderlyingRelVol', 1.0)}x)</td>"
         html_content += f"<td style='color: #eab308; font-weight: bold;'>{premium_str}</td>"
         html_content += f"<td style='color: {type_color}; font-weight: bold;'>{r['Type']}</td>"
         html_content += f"<td>${r['Strike']:.2f}</td>"
@@ -767,22 +730,13 @@ def publish_to_wordpress(results, ai_log):
         html_content += f"<td>{r.get('Gamma', 'N/A')}</td>"
         html_content += f"<td>{r.get('Theta', 'N/A')}</td>"
         html_content += f"<td>{r.get('Earnings', 'Unknown')}</td>"
-        html_content += f"</tr>"
-    html_content += "</table></div>"
-    
-    html_content += "</div>" # close ai-trader-dashboard
-    
-    wp_block_content = f'<!-- wp:html -->\n{html_content}\n<!-- /wp:html -->'
-    data = {'content': wp_block_content}
-    
-    try:
-        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-        response = requests.post(WP_URL, json=data, auth=(WP_USERNAME, WP_APP_PASSWORD), verify=False, timeout=30)
-        response.raise_for_status()
-        console.print('[bold green]Successfully updated WordPress dashboard! (https://quarx.ca/?page_id=601)[/bold green]')
-    except Exception as e:
-        response_text = getattr(response, 'text', '') if 'response' in locals() else 'No response object'
-        console.print(f'[bold red]Error publishing to WordPress: {e}\\nResponse body: {response_text}[/bold red]')
+        html_content += "</tr>"
+    html_content += "</table></div></div></body></html>"
+
+    os.makedirs(os.path.dirname(filename), exist_ok=True)
+    with open(filename, "w", encoding="utf-8") as f:
+        f.write(html_content)
+    console.print(f"[bold green]Saved local options report to {filename}[/bold green]")
 
 def main():
     parser = argparse.ArgumentParser(description="AI Options Scanner")
@@ -792,20 +746,25 @@ def main():
                         help="Number of top unique anomalies to run through AI sentiment analysis (default: 20)")
     parser.add_argument("--max_price", type=float, default=100.0,
                         help="Maximum options price to scan (default: 100.0 for contract cost < $10,000)")
-    parser.add_argument("--llm_model", type=str, default="llama3",
-                        help="Local LLM model name for Ollama (default: llama3)")
+    parser.add_argument("--llm_model", type=str, default=os.getenv("OLLAMA_MODEL", "qwen2.5:14b"),
+                        help="Local LLM model name for Ollama (default: qwen2.5:14b)")
     args = parser.parse_args()
 
-    console.print("\n[bold]🤖 AI Options Scanner (Market Sentiment + Volume Anomalies) 🤖[/bold]")
-    console.print(f"[dim]Scanning the market for unusual volume, then using Llama3 to analyze the top {args.ai_limit} anomalies.[/dim]\n")
+    provider = get_default_provider()
+    console.print("\n[bold]🤖 AI Options Scanner (Independent Options Flow + Local AI) 🤖[/bold]")
+    console.print(
+        f"[dim]Provider: {provider.name} ({provider.data_granularity}, "
+        f"trade-level flow={provider.supports_trade_level_flow}) | LLM: {args.llm_model}[/dim]\n"
+    )
     
     if args.source == 'nasdaq':
         tickers = get_nasdaq_tickers()
     elif args.source == 'watchlist':
         tickers = []
-        if os.path.exists('/Users/alok/Documents/GitHub/AI_trader/my_tickers.txt'):
+        watchlist_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'my_tickers.txt')
+        if os.path.exists(watchlist_path):
             try:
-                with open('/Users/alok/Documents/GitHub/AI_trader/my_tickers.txt', 'r') as f:
+                with open(watchlist_path, 'r') as f:
                     tickers = [line.strip().upper() for line in f if line.strip() and not line.startswith('#')]
             except Exception as e:
                 console.print(f"[yellow]Could not read my_tickers.txt: {e}[/yellow]")
@@ -839,8 +798,8 @@ def main():
         else:
             r["Strategy"] = "Single"
             
-    # Sort by the highest Premium (Dollar Volume)
-    results.sort(key=lambda x: x["Premium"], reverse=True)
+    # Sort by AnomalyScore then Premium, preserving all qualifying contracts
+    results.sort(key=lambda x: (x.get("AnomalyScore", 0.0), x["Premium"]), reverse=True)
     
     table = Table(title="🔥 Highly Unusual Options Volume (Top 50) 🔥")
     table.add_column("Scan Time", style="dim", justify="center")
@@ -886,20 +845,19 @@ def main():
             if len(top_20) == args.ai_limit:
                 break
     
-    # --- Deferred Whale Detection: Only run on the final top picks ---
-    console.print(f"\n[bold cyan]🐋 Running whale/drip detection on top {len(top_20)} anomalies...[/bold cyan]")
+    # --- Deferred Candle Concentration Check: Only run on the final top picks ---
+    console.print(f"\n[bold cyan]Checking 1m candle volume concentration on top {len(top_20)} anomalies (not trade-level sweeps)...[/bold cyan]")
     whale_tickers_done = set()
     for r in top_20:
         ticker = r["Ticker"]
         if ticker in whale_tickers_done:
             continue
         whale_tickers_done.add(ticker)
-        # Detect whale prints for ALL results of this ticker (not just the top entry)
         for res_item in results:
             if res_item["Ticker"] == ticker and res_item.get("Execution") == "PENDING":
                 cs = res_item.get("ContractSymbol", "")
                 if cs:
-                    res_item["Execution"] = detect_whale_print(cs)
+                    res_item["Execution"] = detect_candle_volume_concentration(cs, provider=provider)
                 else:
                     res_item["Execution"] = "UNKNOWN"
     # Mark any remaining PENDING entries as UNKNOWN (not in top picks)
@@ -1005,42 +963,49 @@ def main():
     console.print(ai_table)
     
     try:
-        conn = sqlite3.connect("trading_log.db", timeout=30.0)
+        db_path = os.getenv("AI_TRADER_DB", "trading_log.db")
+        conn = sqlite3.connect(db_path, timeout=30.0)
         import pytz
         est_tz = pytz.timezone("US/Eastern")
         current_time = datetime.datetime.now(est_tz).strftime("%Y-%m-%d %H:%M:%S")
-        
-        for r in results[:50]:
+
+        for r in results:
             r["scan_time"] = current_time
-        # Save ONLY the Top 50 results into unusual_options to prevent DB bloat
-        df_results = pd.DataFrame(results[:50])
-        unusual_cols = ["Ticker", "Stock Price", "Type", "Exp", "Strike", "Volume", "OI", 
-                        "Vol/OI", "Last Price", "IV", "Execution", "scan_time", 
-                        "Premium", "Strategy", "Delta", "Gamma", "Theta"]
+        # Preserve ALL qualifying contracts in unusual_options (not truncated to 50)
+        df_results = pd.DataFrame(results)
+        unusual_cols = [
+            "Ticker", "Stock Price", "UnderlyingRelVol", "UnderlyingContext",
+            "Type", "Exp", "Strike", "Volume", "OI", "Vol/OI", "Last Price",
+            "IV", "AnomalyScore", "Execution", "DataGranularity", "scan_time",
+            "Premium", "Strategy", "Delta", "Gamma", "Theta",
+        ]
         df_results = df_results[[c for c in unusual_cols if c in df_results.columns]]
         df_results.to_sql("unusual_options", conn, if_exists="append", index=False)
-        
+
         df_ai = pd.DataFrame(ai_log)
-        ai_cols = ["Ticker", "Stock Price", "Type", "Exp", "Strike", "Volume", "OI", 
-                   "Vol/OI", "Last Price", "IV", "Execution", "ai_action", "ai_reason", 
-                   "scan_time", "Premium", "Strategy", "take_profit", "stop_loss"]
+        ai_cols = [
+            "Ticker", "Stock Price", "Type", "Exp", "Strike", "Volume", "OI",
+            "Vol/OI", "Last Price", "IV", "AnomalyScore", "Execution", "ai_action",
+            "ai_reason", "scan_time", "Premium", "Strategy", "take_profit", "stop_loss",
+        ]
         df_ai = df_ai[[c for c in ai_cols if c in df_ai.columns]]
         df_ai.to_sql("ai_options_analysis", conn, if_exists="append", index=False)
-        
+
         conn.close()
-        console.print("[green]Successfully saved results to 'unusual_options' and 'ai_options_analysis' in trading_log.db.[/green]")
+        console.print(f"[green]Saved {len(results)} qualifying contracts and {len(ai_log)} AI analyses to {db_path}.[/green]")
     except Exception as e:
         console.print(f"[red]Failed to save to database: {e}[/red]")
-        
-    # Publish the results to WordPress
+
+    # Save local HTML report (no external publishing)
     try:
-        publish_to_wordpress(results, ai_log)
+        save_local_report(results, ai_log)
     except Exception as e:
-        console.print(f"[red]Failed to trigger WordPress publish: {e}[/red]")
+        console.print(f"[red]Failed to save local report: {e}[/red]")
+
 
 if __name__ == "__main__":
+    watchdog = start_watchdog_timer(10800, "Script exceeded maximum runtime limit (3 hours).")
     try:
         main()
     finally:
-        import os
-        os._exit(0)
+        cancel_watchdog_timer(watchdog)

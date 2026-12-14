@@ -22,20 +22,15 @@ import sqlite3
 import pytz
 from rich.console import Console
 from rich.table   import Table
-import signal
+import os
+from runtime_utils import start_watchdog_timer
 
-def global_timeout(signum, frame):
-    raise SystemExit("CRITICAL: Script exceeded maximum runtime limit (1 hour). Force killing to prevent zombie processes.")
-signal.signal(signal.SIGALRM, global_timeout)
-signal.alarm(3600)
+_watchdog = start_watchdog_timer(3600, "Script exceeded maximum runtime limit (1 hour).")
 
 # ---------------------------------------------------------------------------
-# Configuration – adjust only if your WordPress credentials change
+# Configuration
 # ---------------------------------------------------------------------------
-DB_NAME = "trading_log.db"
-WP_URL  = "https://quarx.ca/index.php?rest_route=/wp/v2/pages"  # generic pages endpoint
-WP_USER = "REDACTED_WP_USER"
-WP_PASS = "REDACTED_WP_APP_PASSWORD"
+DB_NAME = os.getenv("AI_TRADER_DB", "trading_log.db")
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -131,15 +126,9 @@ def _print_table(agg, today_only=False):
         tbl.add_row(d, str(data["count"]), f"{data['pct']:.2f}%", f"${data['usd']:,.2f}")
     console.print(tbl)
 
-def _publish_to_wordpress(agg, today_only=True):
-    """Build a tiny HTML block and push it to a **new** WordPress page.
-    The first post creates the page automatically (WordPress returns the new ID).
-    Subsequent runs update the same page – we locate it by the title we set.
-    """
-    import requests, urllib3, json
-    # Choose a unique title so the page can be identified later
-    page_title = "Daily Profit Summary – AI Trader"
-    # Build table rows (only today if today_only=True)
+def _save_local_report(agg, today_only=True, filename="reports/daily_profit_summary.html"):
+    """Build an HTML summary and save it locally (no external publishing)."""
+    page_title = "Daily Profit Summary - AI Trader"
     rows = []
     today = datetime.datetime.now(pytz.timezone("US/Eastern")).strftime("%Y-%m-%d")
     for d, data in sorted(agg.items(), reverse=True):
@@ -149,7 +138,7 @@ def _publish_to_wordpress(agg, today_only=True):
             f"<tr><td>{d}</td><td>{data['count']}</td><td>{data['pct']:.2f}%</td><td>${data['usd']:,.2f}</td></tr>"
         )
     if not rows:
-        return  # nothing to publish today
+        return
     html = (
         f"<h2>{page_title}</h2>"
         "<table border='1' style='border-collapse:collapse;width:100%;text-align:left;'>"
@@ -157,27 +146,10 @@ def _publish_to_wordpress(agg, today_only=True):
         + "".join(rows)
         + "</table>"
     )
-    wp_block = f"<!-- wp:html -->\n{html}\n<!-- /wp:html -->"
-    payload = {"content": wp_block, "title": page_title}
-
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-    try:
-        # First try to see if a page with this title already exists
-        resp = requests.get(WP_URL, auth=(WP_USER, WP_PASS), verify=False)
-        resp.raise_for_status()
-        pages = resp.json()
-        existing = next((p for p in pages if p.get("title", {}).get("rendered") == page_title), None)
-        if existing:
-            # Update the existing page
-            update_url = f"{WP_URL}/{existing['id']}"
-            r = requests.post(update_url, json=payload, auth=(WP_USER, WP_PASS), verify=False, timeout=30)
-        else:
-            # Create a fresh page
-            r = requests.post(WP_URL, json=payload, auth=(WP_USER, WP_PASS), verify=False, timeout=30)
-        r.raise_for_status()
-        Console().print("[bold green]✅ Daily profit page created/updated on WordPress.[/bold green]")
-    except Exception as e:
-        Console().print(f"[bold red]❌ WordPress publish failed: {e}[/bold red]")
+    os.makedirs(os.path.dirname(filename), exist_ok=True)
+    with open(filename, "w", encoding="utf-8") as f:
+        f.write(html)
+    Console().print(f"[bold green]Saved local daily profit report to {filename}[/bold green]")
 
 def main():
     parser = argparse.ArgumentParser(description="Daily profit aggregation")
@@ -196,8 +168,8 @@ def main():
     # Console output – today only unless --all is specified
     _print_table(agg, today_only=not args.all)
 
-    # Publish today’s profit to WordPress (creates a new page on first run)
-    _publish_to_wordpress(agg, today_only=True)
+    # Save today's profit report locally
+    _save_local_report(agg, today_only=True)
 
     conn.close()
 

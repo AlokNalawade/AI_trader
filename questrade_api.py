@@ -23,7 +23,7 @@ def load_token():
 def refresh_questrade_token(refresh_token):
     # Questrade refresh URL
     url = f"https://login.questrade.com/oauth2/token?grant_type=refresh_token&refresh_token={refresh_token}"
-    resp = requests.post(url)
+    resp = requests.post(url, timeout=15)
     resp.raise_for_status()
     data = resp.json()
     save_token(data['access_token'], data['api_server'], data['refresh_token'])
@@ -38,7 +38,7 @@ def get_auth_headers():
 def _get(endpoint, params=None):
     headers, server = get_auth_headers()
     url = f"{server}{endpoint}"
-    resp = requests.get(url, headers=headers, params=params)
+    resp = requests.get(url, headers=headers, params=params, timeout=15)
     
     if resp.status_code == 401:
         # Token expired, try to refresh
@@ -46,7 +46,7 @@ def _get(endpoint, params=None):
         refresh_questrade_token(token_data['refresh_token'])
         headers, server = get_auth_headers()
         url = f"{server}{endpoint}"
-        resp = requests.get(url, headers=headers, params=params)
+        resp = requests.get(url, headers=headers, params=params, timeout=15)
         
     resp.raise_for_status()
     return resp.json()
@@ -97,33 +97,50 @@ def get_1m_candles(symbol_id):
     })
     return data.get("candles", [])
 
-def check_whale_or_drip(yf_option_symbol):
+def check_candle_volume_concentration(yf_option_symbol):
+    """
+    Classify 1-minute option candle volume concentration.
+
+    NOTE: This measures intraday 1-minute candle volume concentration
+    (whether >= 50% of observed volume occurred in a single 1-minute bar).
+    It is NOT trade-by-trade sweep detection; reliable sweep classification
+    requires tick/trade-level execution data with bid/ask aggressor flags.
+    """
     try:
         parsed = parse_yf_option_symbol(yf_option_symbol)
-        if not parsed: return "UNKNOWN"
+        if not parsed:
+            return "UNKNOWN"
         ticker, expiry, option_type, strike_price = parsed
-        
+
         stock_id = get_symbol_id(ticker)
-        if not stock_id: return "UNKNOWN"
-        
+        if not stock_id:
+            return "UNKNOWN"
+
         opt_id = get_option_id(stock_id, expiry, option_type, strike_price)
-        if not opt_id: return "UNKNOWN"
-        
+        if not opt_id:
+            return "UNKNOWN"
+
         candles = get_1m_candles(opt_id)
-        if not candles: return "UNKNOWN"
-        
+        if not candles:
+            return "UNKNOWN"
+
         total_vol = sum(c['volume'] for c in candles)
-        if total_vol == 0: return "UNKNOWN"
-        
+        if total_vol == 0:
+            return "UNKNOWN"
+
         max_vol = max(c['volume'] for c in candles)
-        
+
         if max_vol / total_vol >= 0.5:
-            return "WHALE 🐋"
-        else:
-            return "DRIP 💧"
-            
-    except Exception as e:
+            return "1M_CONCENTRATED"
+        return "1M_DISTRIBUTED"
+
+    except Exception:
         return "UNKNOWN"
+
+
+def check_whale_or_drip(yf_option_symbol):
+    """Backward-compatible alias for check_candle_volume_concentration."""
+    return check_candle_volume_concentration(yf_option_symbol)
 
 if __name__ == "__main__":
     print("Welcome to the Questrade API Setup!")

@@ -11,15 +11,11 @@ import yfinance as yf
 from rich.console import Console
 from rich.table import Table
 import datetime
-import requests
-import urllib3
 import sys
 import os
 import time
-
-# Suppress warnings
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 import logging
+
 logging.getLogger('yfinance').setLevel(logging.CRITICAL)
 
 # Force UTF-8 encoding for standard output on Windows
@@ -28,10 +24,7 @@ if sys.platform == 'win32':
 
 console = Console()
 
-DB_NAME = "trading_log.db"
-WP_URL = "https://quarx.ca/index.php?rest_route=/wp/v2/pages"
-WP_USER = "REDACTED_WP_USER"
-WP_PASS = "REDACTED_WP_APP_PASSWORD"
+DB_NAME = os.getenv("AI_TRADER_DB", "trading_log.db")
 
 ticker_history_cache = {}
 
@@ -93,32 +86,12 @@ def evaluate_stock_mfe(ticker, scan_date, action, entry_stock_price, exp_date):
         pass
     return None, "Error", 0.0, None, 0.0, 0.0
 
-def publish_to_wordpress(html_content, title="AI Options Performance Dashboard"):
-    """Publishes the performance report to WordPress."""
-    console.print('[cyan]Publishing evaluator dashboard to WordPress...[/cyan]')
-    wp_block = f'<!-- wp:html -->\n{html_content}\n<!-- /wp:html -->'
-    payload = {"content": wp_block, "title": title, "status": "publish"}
-    
-    try:
-        # First try to see if a page with this title already exists
-        resp = requests.get(WP_URL, auth=(WP_USER, WP_PASS), verify=False, timeout=30)
-        resp.raise_for_status()
-        pages = resp.json()
-        existing = next((p for p in pages if p.get("title", {}).get("rendered") == title), None)
-        
-        if existing:
-            update_url = f"{WP_URL}/{existing['id']}"
-            r = requests.post(update_url, json=payload, auth=(WP_USER, WP_PASS), verify=False, timeout=30)
-            page_url = existing.get('link', f"https://quarx.ca/?page_id={existing['id']}")
-        else:
-            r = requests.post(WP_URL, json=payload, auth=(WP_USER, WP_PASS), verify=False, timeout=30)
-            page_id = r.json().get('id', '')
-            page_url = f"https://quarx.ca/?page_id={page_id}"
-            
-        r.raise_for_status()
-        console.print(f'[bold green]✅ Successfully updated WordPress Performance Page! ({page_url})[/bold green]')
-    except Exception as e:
-        console.print(f'[bold red]Error publishing to WordPress: {e}[/bold red]')
+def save_local_report(html_content, filename="reports/ai_options_evaluation.html"):
+    """Saves the performance report locally instead of publishing externally."""
+    os.makedirs(os.path.dirname(filename), exist_ok=True)
+    with open(filename, "w", encoding="utf-8") as f:
+        f.write(html_content)
+    console.print(f'[bold green]Saved local performance report to {filename}[/bold green]')
 
 def evaluate_ai_trades():
     if not os.path.exists(DB_NAME):
@@ -260,7 +233,7 @@ def evaluate_ai_trades():
             </tbody>
         </table>
         """
-        publish_to_wordpress(html_content)
+        save_local_report(html_content)
 
 if __name__ == "__main__":
     evaluate_ai_trades()

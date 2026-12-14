@@ -26,15 +26,13 @@ def get_dynamic_tickers():
     ]
     
     headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-    import urllib3
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     
     all_market_tickers = []
     
     try:
         for url in urls:
             try:
-                response = requests.get(url, headers=headers, verify=False)
+                response = requests.get(url, headers=headers, timeout=30)
                 response.raise_for_status()
                 tables = pd.read_html(response.text)
                 df = tables[0]
